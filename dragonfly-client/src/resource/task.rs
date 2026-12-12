@@ -58,7 +58,7 @@ use dragonfly_client_util::{
 };
 use futures::future::select_all;
 use leaky_bucket::RateLimiter;
-use reqwest::header::HeaderMap;
+use reqwest::{header::HeaderMap, StatusCode};
 use std::net::IpAddr;
 use std::path::Path;
 use std::str::FromStr;
@@ -621,6 +621,8 @@ impl Task {
             .await
         {
             Ok(finished_pieces) => finished_pieces,
+            // A terminal origin error must reach the caller with its original status and headers.
+            Err(err @ Error::BackendError(_)) => return Err(err),
             Err(err) => {
                 error!("download with scheduler error: {:?}", err);
 
@@ -1046,53 +1048,24 @@ impl Task {
                         interested_pieces.clone(),
                     );
 
-                    // Download the pieces from the source.
-                    let partial_finished_pieces = match self
+                    // Only remaining pieces are dispatched, so workers can append directly
+                    // to the progress already made with parents.
+                    let progress = Arc::new(std::sync::Mutex::new(finished_pieces));
+                    let result = self
                         .download_partial_with_scheduler_from_source(
                             task,
                             host_id,
                             peer_id,
-                            remaining_interested_pieces.clone(),
-                            request.clone(),
-                            download_progress_tx.clone(),
+                            remaining_interested_pieces,
+                            request,
+                            download_progress_tx,
                             in_stream_tx.clone(),
+                            progress.clone(),
                         )
-                        .await
-                    {
-                        Ok(finished_pieces) => finished_pieces,
-                        Err(err) => {
-                            in_stream_tx
-                                .send_timeout(AnnouncePeerRequest {
-                                    host_id: host_id.to_string(),
-                                    task_id: task_id.to_string(),
-                                    peer_id: peer_id.to_string(),
-                                    request: Some(
-                                        announce_peer_request::Request::DownloadPeerBackToSourceFailedRequest(
-                                            DownloadPeerBackToSourceFailedRequest {
-                                                description: Some(err.to_string()),
-                                            },
-                                        ),
-                                    ),
-                                }, REQUEST_TIMEOUT)
-                                .await
-                                .unwrap_or_else(|err| {
-                                    error!("send DownloadPeerBackToSourceFailedRequest failed: {:?}", err)
-                                });
-                            debug!("sent DownloadPeerBackToSourceFailedRequest");
+                        .await;
+                    let finished_pieces = std::mem::take(&mut *progress.lock()?);
 
-                            // Wait for the latest message to be sent.
-                            in_stream_tx.closed().await;
-                            return Ok(finished_pieces);
-                        }
-                    };
-
-                    // Merge the finished pieces.
-                    finished_pieces = self.piece.merge_finished_pieces(
-                        finished_pieces.clone(),
-                        partial_finished_pieces.clone(),
-                    );
-
-                    if partial_finished_pieces.len() == remaining_interested_pieces.len() {
+                    if result.is_ok() && finished_pieces.len() == interested_pieces.len() {
                         // Send the download peer finished request.
                         match in_stream_tx
                             .send_timeout(
@@ -1121,6 +1094,10 @@ impl Task {
                         return Ok(finished_pieces);
                     }
 
+                    let description = match &result {
+                        Err(err) => err.to_string(),
+                        Ok(()) => "not all pieces are downloaded from source".to_string(),
+                    };
                     match in_stream_tx
                         .send_timeout(AnnouncePeerRequest {
                             host_id: host_id.to_string(),
@@ -1129,7 +1106,7 @@ impl Task {
                             request: Some(
                                 announce_peer_request::Request::DownloadPeerBackToSourceFailedRequest(
                                     DownloadPeerBackToSourceFailedRequest {
-                                        description: Some("not all pieces are downloaded from source".to_string()),
+                                        description: Some(description),
                                     },
                                 ),
                             ),
@@ -1141,8 +1118,27 @@ impl Task {
                         }
                     }
 
-                    // Wait for the latest message to be sent.
-                    in_stream_tx.closed().await;
+                    // A stalled scheduler must not prevent the proxy from seeing the error.
+                    if tokio::time::timeout(REQUEST_TIMEOUT, in_stream_tx.closed())
+                        .await
+                        .is_err()
+                    {
+                        warn!("timed out waiting for scheduler to close the back-to-source stream");
+                    }
+
+                    // Direct fallback would use the same URL and request headers.
+                    if let Err(Error::BackendError(err)) = result {
+                        if matches!(
+                            err.status_code,
+                            Some(
+                                StatusCode::UNAUTHORIZED
+                                    | StatusCode::FORBIDDEN
+                                    | StatusCode::NOT_FOUND
+                            )
+                        ) {
+                            return Err(Error::BackendError(err));
+                        }
+                    }
                     return Ok(finished_pieces);
                 }
                 announce_peer_response::Response::MetadataOnlyResponse(_) => {
@@ -1681,7 +1677,8 @@ impl Task {
         request: Download,
         download_progress_tx: Sender<Result<DownloadTaskResponse, Status>>,
         in_stream_tx: Sender<AnnouncePeerRequest>,
-    ) -> ClientResult<Vec<metadata::Piece>> {
+        progress: Arc<std::sync::Mutex<Vec<metadata::Piece>>>,
+    ) -> ClientResult<()> {
         // Get the id of the task.
         let task_id = task.id.as_str();
 
@@ -1690,10 +1687,6 @@ impl Task {
             .try_into()
             .or_err(ErrorType::ParseError)?;
 
-        // Initialize the finished pieces.
-        let mut finished_pieces: Vec<metadata::Piece> = Vec::new();
-
-        // Download the piece from the local.
         let mut join_set = JoinSet::new();
         let semaphore = Arc::new(Semaphore::new(
             self.config.download.back_to_source_concurrent_piece_count as usize,
@@ -1722,7 +1715,8 @@ impl Task {
                 model_scope: Option<ModelScope>,
                 open_csg: Option<OpenCsg>,
                 permit: OwnedSemaphorePermit,
-            ) -> ClientResult<metadata::Piece> {
+                progress: Arc<std::sync::Mutex<Vec<metadata::Piece>>>,
+            ) -> ClientResult<()> {
                 let piece_id = piece_manager.id(task_id.as_str(), number);
                 debug!("start to download piece {} from source", piece_id);
 
@@ -1835,6 +1829,11 @@ impl Task {
                         });
                 }
 
+                // Record progress after the notification, before the next await.
+                // A sibling failure can cancel this worker during the scheduler report.
+                // Metadata-only notifications remain best effort on disconnect.
+                progress.lock()?.push(metadata);
+
                 // Send the download piece finished request.
                 in_stream_tx
                         .send_timeout(
@@ -1857,7 +1856,7 @@ impl Task {
                         });
 
                 debug!("finished piece {} from source", piece_id);
-                Ok(metadata)
+                Ok(())
             }
 
             let task_id = task_id.to_string();
@@ -1880,6 +1879,7 @@ impl Task {
             }
 
             let interrupt = interrupt.clone();
+            let progress = progress.clone();
             join_set.spawn(
                 async move {
                     download_from_source(
@@ -1902,6 +1902,7 @@ impl Task {
                         model_scope,
                         open_csg,
                         permit,
+                        progress,
                     )
                     .await
                     .inspect_err(|_| interrupt.store(true, Ordering::SeqCst))
@@ -1910,105 +1911,56 @@ impl Task {
             );
         }
 
-        // Wait for the pieces to be downloaded.
-        while let Some(message) = join_set
-            .join_next()
-            .await
-            .transpose()
-            .or_err(ErrorType::AsyncRuntimeError)?
-        {
-            match message {
-                Ok(metadata) => {
-                    // Store the finished piece.
-                    finished_pieces.push(metadata.clone());
+        while let Some(message) = join_set.join_next().await {
+            let err = match message.or_err(ErrorType::AsyncRuntimeError) {
+                Ok(Ok(())) => continue,
+                Ok(Err(err)) => err,
+                Err(err) => err.into(),
+            };
+            // No worker may deliver another piece after we start direct fallback.
+            join_set.shutdown().await;
+
+            let response = match &err {
+                Error::BackendError(backend) => {
+                    download_piece_back_to_source_failed_request::Response::Backend(Backend {
+                        message: backend.message.clone(),
+                        header: headermap_to_hashmap(&backend.header.clone().unwrap_or_default()),
+                        status_code: backend.status_code.map(|code| code.as_u16() as i32),
+                    })
                 }
-                Err(Error::BackendError(err)) => {
-                    join_set.shutdown().await;
-
-                    // Send the download piece http failed request.
-                    in_stream_tx.send_timeout(AnnouncePeerRequest {
-                                    host_id: host_id.to_string(),
-                                    task_id: task_id.to_string(),
-                                    peer_id: peer_id.to_string(),
-                                    request: Some(announce_peer_request::Request::DownloadPieceBackToSourceFailedRequest(
-                                            DownloadPieceBackToSourceFailedRequest{
-                                                piece_number: None,
-                                                response: Some(download_piece_back_to_source_failed_request::Response::Backend(
-                                                        Backend{
-                                                            message: err.message.clone(),
-                                                            header: headermap_to_hashmap(&err.header.clone().unwrap_or_default()),
-                                                            status_code: err.status_code.map(|code| code.as_u16() as i32),
-                                                        }
-                                                )),
-                                            }
-                                    )),
-                                }, REQUEST_TIMEOUT)
-                                .await
-                                .unwrap_or_else(|err| error!("send DownloadPieceBackToSourceFailedRequest error: {:?}", err));
-
-                    // If the backend error with source, return the error.
-                    // It will stop the download from the source with scheduler
-                    // and download from the source directly from beginning.
-                    return Err(Error::BackendError(err));
-                }
-                Err(Error::SendTimeout) => {
-                    join_set.shutdown().await;
-
-                    // Send the download piece failed request.
-                    in_stream_tx.send_timeout(AnnouncePeerRequest {
-                                    host_id: host_id.to_string(),
-                                    task_id: task_id.to_string(),
-                                    peer_id: peer_id.to_string(),
-                                    request: Some(announce_peer_request::Request::DownloadPieceBackToSourceFailedRequest(
-                                            DownloadPieceBackToSourceFailedRequest{
-                                                piece_number: None,
-                                                response: Some(download_piece_back_to_source_failed_request::Response::Unknown(
-                                                        Unknown{
-                                                            message: Some("send timeout".to_string()),
-                                                        }
-                                                )),
-                                            }
-                                    )),
-                                }, REQUEST_TIMEOUT)
-                                .await
-                                .unwrap_or_else(|err| error!("send DownloadPieceBackToSourceFailedRequest error: {:?}", err));
-
-                    // If the send timeout with scheduler or download progress, return
-                    // the finished pieces. It will stop the download from the source with
-                    // scheduler and download from the source directly from middle.
-                    return Ok(finished_pieces);
-                }
-                Err(err) => {
-                    join_set.shutdown().await;
-
-                    // Send the download piece failed request.
-                    in_stream_tx.send_timeout(AnnouncePeerRequest {
-                                    host_id: host_id.to_string(),
-                                    task_id: task_id.to_string(),
-                                    peer_id: peer_id.to_string(),
-                                    request: Some(announce_peer_request::Request::DownloadPieceBackToSourceFailedRequest(
-                                            DownloadPieceBackToSourceFailedRequest{
-                                                piece_number: None,
-                                                response: Some(download_piece_back_to_source_failed_request::Response::Unknown(
-                                                        Unknown{
-                                                            message: Some(err.to_string()),
-                                                        }
-                                                )),
-                                            }
-                                    )),
-                                }, REQUEST_TIMEOUT)
-                                .await
-                                .unwrap_or_else(|err| error!("send DownloadPieceBackToSourceFailedRequest error: {:?}", err));
-
-                    // If the unknown error, return the error.
-                    // It will stop the download from the source with scheduler
-                    // and download from the source directly from beginning.
-                    return Err(err);
-                }
+                _ => download_piece_back_to_source_failed_request::Response::Unknown(Unknown {
+                    message: Some(err.to_string()),
+                }),
+            };
+            if let Err(send_err) = in_stream_tx
+                .send_timeout(
+                    AnnouncePeerRequest {
+                        host_id: host_id.to_string(),
+                        task_id: task_id.to_string(),
+                        peer_id: peer_id.to_string(),
+                        request: Some(
+                            announce_peer_request::Request::DownloadPieceBackToSourceFailedRequest(
+                                DownloadPieceBackToSourceFailedRequest {
+                                    piece_number: None,
+                                    response: Some(response),
+                                },
+                            ),
+                        ),
+                    },
+                    REQUEST_TIMEOUT,
+                )
+                .await
+            {
+                error!(
+                    "send DownloadPieceBackToSourceFailedRequest error: {:?}",
+                    send_err
+                );
             }
+
+            return Err(err);
         }
 
-        Ok(finished_pieces)
+        Ok(())
     }
 
     /// Downloads a partial task from a local.
@@ -2733,7 +2685,209 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dynconfig::Dynconfig;
+    use dragonfly_api::scheduler::v2::AnnouncePeerResponse;
+    use mocktail::server::{MockServer, MockServerConfig};
     use tempfile::tempdir;
+
+    // The scheduler directs the peer to the origin and closes the RPC on peer failure.
+    async fn announce_peer(
+        axum::extract::State(failed): axum::extract::State<Arc<Notify>>,
+        request: axum::extract::Request,
+    ) -> http::Response<tonic::body::Body> {
+        use announce_peer_request::Request as Event;
+        let service = tower::service_fn(
+            move |request: Request<tonic::Streaming<AnnouncePeerRequest>>| {
+                let failed = failed.clone();
+                let responses = request
+                    .into_inner()
+                    .map(|message| message.unwrap().request.unwrap())
+                    .take_while(move |event| {
+                        if matches!(event, Event::DownloadPeerBackToSourceFailedRequest(_)) {
+                            failed.notify_one();
+                            return false;
+                        }
+                        true
+                    })
+                    .filter_map(|event| {
+                        matches!(event, Event::RegisterPeerRequest(_)).then(|| {
+                            Ok(AnnouncePeerResponse {
+                                response: Some(
+                                    announce_peer_response::Response::NeedBackToSourceResponse(
+                                        Default::default(),
+                                    ),
+                                ),
+                            })
+                        })
+                    });
+                std::future::ready(Ok(tonic::Response::new(responses)))
+            },
+        );
+        tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+            .streaming(service, request)
+            .await
+    }
+
+    async fn source_task(dir: &Path, failed: Arc<Notify>) -> Task {
+        let (_, health) = tonic_health::server::health_reporter();
+        let routes = tonic::service::Routes::new(health)
+            .into_axum_router()
+            .route(
+                "/scheduler.v2.Scheduler/AnnouncePeer",
+                axum::routing::post(announce_peer).with_state(failed),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_routes(routes.into())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let path = dir.join("dynconfig.yaml");
+        std::fs::write(&path, format!("scheduler:\n  addrs: ['{addr}']\n")).unwrap();
+        let mut config = Config::default();
+        config.manager.addr = None;
+        config.backend.max_retries = 0;
+        config.download.back_to_source_concurrent_piece_count = 1;
+        let config = Arc::new(config);
+        let shutdown = shutdown::Shutdown::default();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let dynconfig = Dynconfig::new(config.clone(), path, shutdown.clone(), tx.clone())
+            .await
+            .unwrap();
+        let client = SchedulerClient::new(config.clone(), Arc::new(dynconfig))
+            .await
+            .unwrap();
+        let limiter = Arc::new(RateLimiter::builder().max(1024).initial(1024).build());
+        Task::new(
+            config.clone(),
+            Arc::new(IDGenerator::new("127.0.0.1".into(), "test".into(), false)),
+            Arc::new(
+                Storage::new(config.clone(), dir, dir.to_path_buf())
+                    .await
+                    .unwrap(),
+            ),
+            Arc::new(client),
+            Arc::new(BackendFactory::new(config, None).unwrap()),
+            limiter.clone(),
+            limiter.clone(),
+            limiter,
+            shutdown,
+            tx,
+        )
+        .unwrap()
+    }
+
+    async fn check_source_retry(
+        status: StatusCode,
+        retry: bool,
+        need_piece_content: bool,
+        capacity: usize,
+    ) {
+        let dir = tempdir().unwrap();
+        let failed = Arc::new(Notify::new());
+        let manager = source_task(dir.path(), failed.clone()).await;
+        let mut origin = MockServer::new_http("origin").with_config(MockServerConfig {
+            listen_addr: [127, 0, 0, 1].into(),
+            ..Default::default()
+        });
+        origin.mock(|when, then| {
+            when.get().header("range", "bytes=0-3");
+            then.status(StatusCode::PARTIAL_CONTENT)
+                .headers([("content-range", "bytes 0-3/8")])
+                .text("abcd");
+        });
+        origin.mock_with_options(0, Some(1), |when, then| {
+            when.get().header("range", "bytes=4-7");
+            then.status(status).headers([("x-origin", "first")]);
+        });
+        origin.mock_with_options(1, None, |when, then| {
+            when.get().header("range", "bytes=4-7");
+            then.status(StatusCode::PARTIAL_CONTENT)
+                .headers([("content-range", "bytes 4-7/8")])
+                .text("efgh");
+        });
+        origin.start().await.unwrap();
+        let task = manager
+            .storage
+            .download_task_started(&"a".repeat(64), 4, 8, None)
+            .await
+            .unwrap();
+        let request = Download {
+            url: origin.url("/blob").to_string(),
+            scheduling_policy: SchedulingPolicy::Always as i32,
+            need_piece_content,
+            ..Default::default()
+        };
+        let (tx, mut rx) = mpsc::channel(capacity);
+        let (result, messages) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                manager.download(&task, "host", "peer", request, tx),
+                async {
+                    // Only drain notifications after the scheduled workers have stopped.
+                    failed.notified().await;
+                    let mut messages = Vec::new();
+                    while let Some(message) = rx.recv().await {
+                        messages.push(message.unwrap());
+                    }
+                    messages
+                }
+            )
+        })
+        .await
+        .unwrap();
+        if retry {
+            result.unwrap();
+        } else {
+            let Err(Error::BackendError(err)) = result else {
+                panic!("expected {status}, got {result:?}");
+            };
+            assert_eq!(err.status_code, Some(status));
+            assert_eq!(err.header.unwrap()["x-origin"], "first");
+        }
+        let mut pieces = Vec::new();
+        for message in messages {
+            if let Some(download_task_response::Response::DownloadPieceFinishedResponse(response)) =
+                message.response
+            {
+                let piece = response.piece.unwrap();
+                pieces.push(piece.number);
+                if need_piece_content {
+                    let expected = if piece.number == 0 { b"abcd" } else { b"efgh" };
+                    assert_eq!(piece.content.as_deref(), Some(expected.as_slice()));
+                }
+            }
+        }
+        assert_eq!(pieces, if retry { vec![0, 1] } else { vec![0] });
+        // Mock priority orders these as first failure, direct retry and piece 0.
+        let requests: Vec<_> = origin.mocks().iter().map(|m| m.match_count()).collect();
+        assert_eq!(requests, [1, usize::from(retry), 1]);
+    }
+
+    #[tokio::test]
+    async fn source_rejection_stops_without_direct_fallback() {
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+        ] {
+            check_source_retry(status, false, false, 8).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn source_fallback_only_delivers_missing_pieces() {
+        check_source_retry(StatusCode::SERVICE_UNAVAILABLE, true, true, 8).await;
+        check_source_retry(StatusCode::TOO_MANY_REQUESTS, true, false, 8).await;
+        check_source_retry(StatusCode::REQUEST_TIMEOUT, true, false, 8).await;
+    }
+
+    #[tokio::test]
+    async fn source_fallback_delivers_cached_piece_if_notification_was_cancelled() {
+        // The start message occupies the only slot. Piece 0 is written but its
+        // notification stays pending when piece 1 fails and cancels the worker.
+        check_source_retry(StatusCode::SERVICE_UNAVAILABLE, true, false, 1).await;
+    }
 
     #[tokio::test]
     async fn delete_task_removes_the_task_from_storage() {
